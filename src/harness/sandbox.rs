@@ -53,6 +53,11 @@ pub fn bwrap_path() -> Option<PathBuf> {
 const TMP_TMPFS_BYTES: &str = "1073741824"; // 1 GiB
 const SHM_TMPFS_BYTES: &str = "1073741824"; // 1 GiB
 const RUN_TMPFS_BYTES: &str = "67108864"; // 64 MiB
+/// The worker's writable scratch (cwd, HOME, TMPDIR, CUDA JIT cache) is a
+/// private tmpfs, never a host directory, so a solver cannot fill the runner's
+/// disk (docs/SECURITY-REVIEW.md, Pass 3, H16). Only the staged solver binary
+/// is bind-mounted into it, read-only.
+const SCRATCH_TMPFS_BYTES: &str = "1073741824"; // 1 GiB
 
 /// Verify that `/dev/nvidia<minor>` exists on the host before launching a
 /// sandboxed GPU worker (fail closed on misconfigured `TPOW_GPU_MINOR`).
@@ -241,8 +246,11 @@ fn bwrap_command_with_paths(
             c.args(["--ro-bind", "/dev/null", &hidden]);
         }
     }
-    // The solver binary is copied into the scratch dir before launch.
-    c.args(["--bind", &scratch, &scratch]);
+    // Scratch is a size-capped private tmpfs at the same path (H16); the staged
+    // solver binary (copied there by the harness before launch) is bound in read-only.
+    let solver = spec.solver.display().to_string();
+    c.args(["--size", SCRATCH_TMPFS_BYTES, "--tmpfs", &scratch]);
+    c.args(["--ro-bind", &solver, &solver]);
     // The new root is bwrap's tmpfs: make it read-only once every mount point
     // exists (scratch, /tmp, /dev/shm and /run stay writable mounts of their own).
     c.args(["--remount-ro", "/", "--chdir", &scratch]);
@@ -427,8 +435,20 @@ mod tests {
         let extra_pos = pos(&["--ro-bind", &cuda_lib_s, &cuda_lib_s]);
         let hide_file_pos = pos(&["--ro-bind", "/dev/null", &secret_file_s]);
         let hide_dir_pos = pos(&["--size", RUN_TMPFS_BYTES, "--tmpfs", &secret_dir_s]);
-        let scratch_pos = pos(&["--bind", &scratch_s, &scratch_s]);
+        let scratch_pos = pos(&["--size", SCRATCH_TMPFS_BYTES, "--tmpfs", &scratch_s]);
+
         let remount_pos = pos(&["--remount-ro", "/"]);
+        let solver_s = solver.display().to_string();
+        let solver_pos = pos(&["--ro-bind", &solver_s, &solver_s]);
+        assert!(
+            scratch_pos < solver_pos,
+            "solver must be bound after the scratch tmpfs"
+        );
+        assert!(solver_pos < remount_pos);
+        // The host scratch directory itself is never bind-mounted writable.
+        assert!(!args
+            .windows(3)
+            .any(|w| w == ["--bind", &scratch_s, &scratch_s]));
 
         assert!(usr_pos < tmp_pos);
         assert!(tmp_pos < shm_pos);

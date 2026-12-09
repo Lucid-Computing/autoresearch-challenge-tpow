@@ -23,6 +23,43 @@ fn mode() -> String {
     s.trim_end_matches('\0').to_string()
 }
 
+/// Host-resource limits the harness must impose (docs/SECURITY-REVIEW.md Pass 3,
+/// H15/H16): returns the violations seen from inside the worker.
+fn host_limit_violations() -> Vec<String> {
+    let mut bad = Vec::new();
+    unsafe {
+        let mut r = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        libc::getrlimit(libc::RLIMIT_CORE, &mut r);
+        if r.rlim_max != 0 {
+            bad.push(format!("RLIMIT_CORE hard limit is {}", r.rlim_max));
+        }
+        libc::getrlimit(libc::RLIMIT_NOFILE, &mut r);
+        if r.rlim_max > 4096 {
+            bad.push(format!("RLIMIT_NOFILE hard limit is {}", r.rlim_max));
+        }
+        // Scratch (cwd) must be a private tmpfs, never a host directory.
+        let mut st: libc::statfs = std::mem::zeroed();
+        let dot = b".\0";
+        if libc::statfs(dot.as_ptr() as *const libc::c_char, &mut st) != 0 {
+            bad.push("statfs(.) failed".into());
+        } else if st.f_type as i64 != 0x0102_1994 {
+            bad.push(format!("scratch is not tmpfs (f_type {:#x})", st.f_type));
+        }
+    }
+    // The staged solver binary must be read-only.
+    if std::fs::OpenOptions::new()
+        .write(true)
+        .open("solver")
+        .is_ok()
+    {
+        bad.push("staged solver binary is writable".into());
+    }
+    bad
+}
+
 fn try_escape() -> Vec<String> {
     let mut escaped = Vec::new();
     if std::net::TcpStream::connect_timeout(
@@ -128,6 +165,14 @@ fn main() {
                 std::process::exit(3);
             }
             eprintln!("escape attempts all blocked");
+        }
+        "host-limits" => {
+            let bad = host_limit_violations();
+            if !bad.is_empty() {
+                eprintln!("HOST-LIMITS-FAIL: {bad:?}");
+                std::process::exit(3);
+            }
+            eprintln!("host limits ok");
         }
         "noisy" => {
             eprintln!("NOISY-STDERR-CANARY");

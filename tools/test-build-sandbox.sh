@@ -128,6 +128,13 @@ expect_fail "invalid cuda_arch value" \
 expect_fail "TPOW_MAX_SOLVER_BYTES cap enforced" \
   env NVCC="$NVCC" TPOW_BUILD_SANDBOX=off TPOW_MAX_SOLVER_BYTES=1024 tools/build-solver.sh "$d_real" sm_90a "$TMP/out-small"
 
+# 7b. Compiler memory cap (Pass 3, H19): a tiny address-space limit makes the
+#     compile fail closed instead of exhausting host RAM; bad values are rejected.
+expect_fail "TPOW_BUILD_MAX_VMEM_KB cap enforced" \
+  env NVCC="$NVCC" TPOW_BUILD_SANDBOX=off TPOW_BUILD_MAX_VMEM_KB=65536 tools/build-solver.sh "$d_real" sm_90a "$TMP/out-vmem"
+expect_fail "invalid TPOW_BUILD_MAX_VMEM_KB value" \
+  env NVCC="$NVCC" TPOW_BUILD_SANDBOX=off TPOW_BUILD_MAX_VMEM_KB=lots tools/build-solver.sh "$d_real" sm_90a "$TMP/out-vmem2"
+
 # 8. Benign build succeeds and speaks READY protocol.
 if [[ $HAVE_BWRAP -eq 1 ]]; then
   NVCC="$NVCC" TPOW_BUILD_SANDBOX=required tools/build-solver.sh "$d_real" sm_90a "$TMP/out-ok" >/dev/null

@@ -9,6 +9,10 @@
 #                             required: fail without the sandbox (ranked CI); off: never sandbox.
 #      TPOW_BUILD_TIMEOUT_S   compile timeout in seconds (default: 300).
 #      TPOW_MAX_SOLVER_BYTES  max compiled binary size in bytes (default: 268435456 = 256 MiB).
+#      TPOW_BUILD_MAX_VMEM_KB compiler address-space cap in KiB (default: 33554432 = 32 GiB), so a
+#                             template/constexpr bomb cannot exhaust host RAM (Pass 3, H19).
+#      TPOW_CGROUP_PARENT     optional writable cgroup v2 dir: the compile also runs in a child
+#                             cgroup with memory.max = the address-space cap and no swap.
 #
 # The solver sources are UNTRUSTED. A compiler runs no code, but the preprocessor
 # (#include "/abs/path") and the assembler (asm(".incbin \"/abs/path\"")) read any
@@ -125,9 +129,20 @@ fi
 
 WORK="$(mktemp -d)"
 OUT_TMP=""
+BUILD_CG=""
 cleanup() {
   rm -rf -- "$WORK"
   if [[ -n "$OUT_TMP" ]]; then rm -f -- "$OUT_TMP"; fi
+  cleanup_build_cg
+}
+cleanup_build_cg() {
+  [[ -n "$BUILD_CG" && -d "$BUILD_CG" ]] || return 0
+  echo 1 > "$BUILD_CG/cgroup.kill" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    rmdir "$BUILD_CG" 2>/dev/null && return 0
+    sleep 0.2
+  done
+  echo "build-solver.sh: warning: could not remove $BUILD_CG" >&2
 }
 trap cleanup EXIT
 
@@ -200,6 +215,35 @@ if command -v timeout >/dev/null 2>&1; then
   RUN_PREFIX=(timeout -k 10 "$BUILD_TIMEOUT_S")
 fi
 MAX_BLOCKS=$(( (MAX_SOLVER_BYTES + 511) / 512 ))
+MAX_VMEM_KB="${TPOW_BUILD_MAX_VMEM_KB:-33554432}"
+if [[ ! "$MAX_VMEM_KB" =~ ^[1-9][0-9]*$ ]]; then
+  echo "build-solver.sh: invalid TPOW_BUILD_MAX_VMEM_KB='$MAX_VMEM_KB'" >&2; exit 2
+fi
+
+# Optional cgroup v2 confinement of the compile (same operator knob as tpow-bench).
+if [[ -n "${TPOW_CGROUP_PARENT:-}" ]]; then
+  if [[ ! -f "$TPOW_CGROUP_PARENT/cgroup.procs" ]]; then
+    echo "build-solver.sh: TPOW_CGROUP_PARENT is not a cgroup v2 directory" >&2; exit 1
+  fi
+  BUILD_CG="$TPOW_CGROUP_PARENT/tpow-build-$$-$RANDOM"
+  mkdir "$BUILD_CG"
+  if [[ -f "$BUILD_CG/memory.max" ]]; then
+    echo $(( MAX_VMEM_KB * 1024 )) > "$BUILD_CG/memory.max"
+    [[ -f "$BUILD_CG/memory.swap.max" ]] && echo 0 > "$BUILD_CG/memory.swap.max"
+  elif [[ "${TPOW_REQUIRE_CGROUP:-0}" == "1" ]]; then
+    rmdir "$BUILD_CG"
+    echo "build-solver.sh: TPOW_REQUIRE_CGROUP=1 but the memory controller is not enabled" >&2; exit 1
+  fi
+fi
+# Enter the build cgroup (subshells only) and apply compile-time rlimits.
+build_limits() {
+  if [[ -n "$BUILD_CG" ]]; then
+    echo "$BASHPID" > "$BUILD_CG/cgroup.procs"
+  fi
+  ulimit -f "$MAX_BLOCKS"
+  ulimit -c 0
+  ulimit -v "$MAX_VMEM_KB"
+}
 
 if [[ $USE_SANDBOX -eq 1 ]]; then
   SB=()
@@ -207,13 +251,13 @@ if [[ $USE_SANDBOX -eq 1 ]]; then
     SB+=("$arg")
   done < <(sandbox_cmd)
   (
-    ulimit -f "$MAX_BLOCKS"
+    build_limits
     "${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"}" "${SB[@]}" -- "${NVCC_CMD[@]}"
   )
 else
   (
     cd "$WORK"
-    ulimit -f "$MAX_BLOCKS"
+    build_limits
     "${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"}" "${NVCC_CMD[@]}"
   )
 fi

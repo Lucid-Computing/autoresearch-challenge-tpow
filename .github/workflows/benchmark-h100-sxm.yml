@@ -12,7 +12,13 @@ concurrency:
 
 jobs:
   benchmark:
-    uses: ./.github/workflows/benchmark-gpu.yml
+    # Executor pinned to the DEFAULT BRANCH, never the dispatched submission ref:
+    # a submission can change only solvers/<track>/, and even a forged caller on a
+    # submissions/* branch cannot swap in a modified executor. The self-hosted
+    # runner group must allow ONLY this workflow ref (docs/RUNNER-HARDENING.md §2).
+    # Repository copies (e.g. the Layr-Labs upstream) must rewrite this owner/repo;
+    # tools/check-repo.py fails CI until they do.
+    uses: Lucid-Computing/autoresearch-challenge-tpow/.github/workflows/benchmark-gpu.yml@main
     with:
       track: h100-sxm
       # Dedicated, otherwise idle GPU host (one runner process per box serialises

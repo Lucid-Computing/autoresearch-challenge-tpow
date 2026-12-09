@@ -153,6 +153,10 @@ Environment variables read by `tpow-bench`:
 | `TPOW_QUIET_WORKER=1` | drop all worker stderr (set in ranked CI) |
 | `TPOW_ALLOW_FORK=1` | disable seccomp process filter (debug only; forces `official: false`) |
 | `TPOW_UNSAFE_NO_SANDBOX` | disable bubblewrap on `"auto"` tracks (rejected on `"bwrap"` tracks; forces `official: false`) |
+| `TPOW_CGROUP_PARENT` | writable cgroup v2 directory; each worker (and each build) runs in a child cgroup with `memory.max`, no swap, `memory.oom.group` and `pids.max` (`docs/RUNNER-HARDENING.md` §5) |
+| `TPOW_REQUIRE_CGROUP=1` | fail closed unless cgroup confinement with the memory and pids controllers works (ranked CI: repository variable) |
+
+Every worker also gets a private 1 GiB tmpfs scratch (only the solver binary is bind-mounted, read-only), `RLIMIT_CORE=0`, `RLIMIT_NOFILE=4096` and `RLIMIT_FSIZE=2 GiB`. The leaderboard's `run_deadline_s` (default 1800 s) bounds the whole run, including worker init, thermal gates and audits. Host-level guardrails for the ranked runners (runner-group restriction, ephemeral hosts, network segmentation) are in [`docs/RUNNER-HARDENING.md`](RUNNER-HARDENING.md), checked by `tools/runner-preflight.sh`.
 
 Outputs written to `--out-dir` (typically `results/<track>/`):
 

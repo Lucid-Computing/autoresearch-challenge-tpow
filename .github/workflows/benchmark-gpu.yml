@@ -2,8 +2,11 @@
 # which Yukon dispatches for each submission (refs/heads/submissions/*).
 #
 # Trust model:
-#   * The harness, scripts and leaderboard config come from a TRUSTED checkout of
-#     the default branch. The submission contributes only solvers/<track>/.
+#   * This executor is called at @main (never the submission ref), and the
+#     self-hosted runner group admits only this workflow ref. The harness, scripts
+#     and leaderboard config come from a TRUSTED checkout at the executor's own
+#     commit, verified to be on the default branch. The submission contributes
+#     only solvers/<track>/.
 #   * The submission tree is audited (regular files/dirs only, safe path charset,
 #     no symlinks/submodules, entry + byte caps), staged into the trusted tree,
 #     and the untrusted checkout is deleted before Setup or Benchmark runs.
@@ -32,22 +35,58 @@ jobs:
   benchmark:
     name: Benchmark ${{ inputs.track }}
     runs-on: ${{ fromJSON(inputs.runs_on) }}
-    timeout-minutes: 120
+    # tpow-bench enforces run_deadline_s (1800 s); this leaves room for setup.
+    timeout-minutes: 45
     outputs:
       score: ${{ steps.score.outputs.value }}
     env:
       TRACK: ${{ inputs.track }}
+      # Operator switches (repository variables, set once the host is ready):
+      # fail closed unless the worker cgroup / strict host posture checks pass.
+      TPOW_REQUIRE_CGROUP: ${{ vars.TPOW_REQUIRE_CGROUP }}
+      TPOW_PREFLIGHT_STRICT: ${{ vars.TPOW_PREFLIGHT_STRICT }}
     steps:
-      - name: Checkout trusted harness (default branch)
+      # Trust anchor (docs/SECURITY-REVIEW.md Pass 3, H18). The harness is checked
+      # out at the exact commit of THIS executor file, which must belong to this
+      # repository and lie on the default branch. A missing job.workflow_sha makes
+      # checkout fail instead of silently falling back to the submission commit.
+      - name: Verify executor provenance
+        shell: bash
+        env:
+          WF_REPO: ${{ job.workflow_repository }}
+          WF_SHA: ${{ job.workflow_sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [[ "$WF_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "executor commit (job.workflow_sha) unavailable: '$WF_SHA'" >&2; exit 1; }
+          if [[ "${WF_REPO,,}" != "${REPO,,}" ]]; then
+            echo "executor workflow comes from '$WF_REPO', not this repository '$REPO'" >&2; exit 1
+          fi
+
+      - name: Checkout trusted harness (executor commit)
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          repository: ${{ github.repository }}
+          ref: ${{ job.workflow_sha || 'refs/heads/__executor-sha-unavailable__' }}
           path: trusted
+          fetch-depth: 0
           persist-credentials: false
           submodules: false
           lfs: false
           # Cleaned in the next step instead, keeping the build caches.
           clean: false
+
+      - name: Verify harness commit is on the default branch
+        working-directory: trusted
+        shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          [[ "$DEFAULT_BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "invalid default branch name" >&2; exit 1; }
+          git fetch --no-tags --quiet origin "+refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH"
+          git merge-base --is-ancestor HEAD "origin/$DEFAULT_BRANCH" \
+            || { echo "harness commit $(git rev-parse HEAD) is not on $DEFAULT_BRANCH; refusing to run" >&2; exit 1; }
 
       # Wipe every untracked and ignored file except the trusted harness build
       # (target/) and pinned CUTLASS, so each submission skips a cold cargo build
@@ -195,6 +234,15 @@ jobs:
             nvidia-smi --query-gpu=index,name,uuid,driver_version,vbios_version,power.limit,power.default_limit,clocks.max.sm,persistence_mode,ecc.mode.current,mig.mode.current --format=csv
             nvidia-smi --query-compute-apps=pid,process_name --format=csv
           } | tee "trusted/results/$TRACK/runner.txt"
+
+      # Host isolation posture (docs/RUNNER-HARDENING.md). Hard checks always
+      # fail closed; posture checks (egress, shared FS, sudo, ephemeral runner,
+      # kernel sysctls) fail closed once the repository variable
+      # TPOW_PREFLIGHT_STRICT=1 is set. Output is safe for public logs.
+      - name: Host security preflight
+        working-directory: trusted
+        shell: bash
+        run: tools/runner-preflight.sh
 
       - name: Setup
         working-directory: trusted

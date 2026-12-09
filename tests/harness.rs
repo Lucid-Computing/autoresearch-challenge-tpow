@@ -540,3 +540,107 @@ extern "C" int tpow_run(const uint8_t*, uint64_t first, uint64_t n, tpow_emit_fn
         );
     }
 }
+
+#[test]
+fn worker_runs_with_host_resource_limits() {
+    // Pass 3 (H15/H16): rlimits, read-only solver, scratch on a private tmpfs.
+    if !have_bwrap() {
+        eprintln!("skipping: bubblewrap not usable here");
+        return;
+    }
+    let d = tmpdir("hostlimits");
+    let lb = leaderboard(&d, &[("sandbox", "bwrap".into())]);
+    let (ok, text) = bench(&d, &lb, &evil("host-limits", &d));
+    assert!(ok, "{text}");
+    assert!(text.contains("host limits ok"), "{text}");
+}
+
+#[test]
+fn run_deadline_bounds_total_runtime() {
+    // Pass 3 (H17): a hanging worker cannot hold the host longer than the run deadline,
+    // even when the per-trial init timeout is much longer.
+    let d = tmpdir("deadline");
+    let lb = leaderboard(
+        &d,
+        &[("run_deadline_s", 2.into()), ("init_timeout_s", 120.into())],
+    );
+    let t = std::time::Instant::now();
+    let (ok, text) = bench(&d, &lb, &evil("hang-init", &d));
+    assert!(!ok);
+    assert!(text.contains("not READY within"), "{text}");
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(30),
+        "took {:?}",
+        t.elapsed()
+    );
+}
+
+#[test]
+fn required_cgroup_fails_closed_without_parent() {
+    let d = tmpdir("cgreq");
+    let lb = leaderboard(&d, &[]);
+    let (ok, text) = bench_env(
+        &d,
+        &lb,
+        Path::new(CPU_SOLVER),
+        &[("TPOW_REQUIRE_CGROUP", "1")],
+    );
+    assert!(!ok);
+    assert!(text.contains("TPOW_CGROUP_PARENT is not set"), "{text}");
+    assert!(!d.join("score.json").exists());
+}
+
+/// A writable cgroup v2 directory for tests (TPOW_TEST_CGROUP_PARENT, else a
+/// child of the unified hierarchy when this process may create one).
+fn test_cgroup_parent(tag: &str) -> Option<PathBuf> {
+    let base = std::env::var_os("TPOW_TEST_CGROUP_PARENT")
+        .map(PathBuf::from)
+        .or_else(|| {
+            ["/sys/fs/cgroup/unified", "/sys/fs/cgroup"]
+                .iter()
+                .map(PathBuf::from)
+                .find(|p| {
+                    p.join("cgroup.procs").is_file() && p.join("cgroup.subtree_control").is_file()
+                })
+        })?;
+    let dir = base.join(format!("tpow-test-{tag}-{}", std::process::id()));
+    std::fs::create_dir(&dir).ok()?;
+    Some(dir)
+}
+
+#[test]
+fn cgroup_confinement_runs_and_cleans_up() {
+    let Some(parent) = test_cgroup_parent("confine") else {
+        eprintln!("skipping: no writable cgroup v2 directory here");
+        return;
+    };
+    let d = tmpdir("cgroup");
+    let lb = leaderboard(&d, &[]);
+    let (ok, text) = bench_env(
+        &d,
+        &lb,
+        Path::new(CPU_SOLVER),
+        &[("TPOW_CGROUP_PARENT", parent.to_str().unwrap())],
+    );
+    // Every per-worker cgroup must be gone afterwards.
+    let leftovers: Vec<_> = std::fs::read_dir(&parent)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("tpow-worker-"))
+        .collect();
+    let _ = std::fs::remove_dir(&parent);
+    assert!(ok, "{text}");
+    assert!(text.contains("cgroup      : "), "{text}");
+    assert!(
+        leftovers.is_empty(),
+        "leftover worker cgroups: {leftovers:?}"
+    );
+    let run: Value =
+        serde_json::from_str(&std::fs::read_to_string(d.join("run.json")).unwrap()).unwrap();
+    assert_eq!(run["cgroup"]["enabled"], true);
+    assert!(run["trials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["cgroup_confined"] == true));
+}
