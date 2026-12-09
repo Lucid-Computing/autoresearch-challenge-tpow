@@ -41,7 +41,54 @@ LEADERBOARD_KEYS = {
     "sandbox_user_namespace",
     "official",
     "cuda_arch",
+    "run_deadline_s",
+    "worker_memory_max_bytes",
+    "worker_pids_max",
 }
+
+# The ranked GPU executor is called at the default branch of THIS repository,
+# never at a local (./) path, which would resolve to the dispatched submission
+# ref (docs/SECURITY-REVIEW.md Pass 3, H18).
+EXECUTOR_PATH = ".github/workflows/benchmark-gpu.yml"
+EXECUTOR_RE = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/\.github/workflows/benchmark-gpu\.yml@main$")
+
+
+def expected_repo() -> str | None:
+    """owner/repo this checkout belongs to (GITHUB_REPOSITORY in CI, else git origin)."""
+    env = os.environ.get("GITHUB_REPOSITORY")
+    if env:
+        return env
+    try:
+        url = subprocess.run(
+            ["git", "-C", str(ROOT), "remote", "get-url", "origin"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+    except Exception:
+        return None
+    m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?$", url)
+    return m.group(1) if m else None
+
+
+def _triggers(data: dict) -> set[str]:
+    on_block = data.get("on", data.get(True))
+    if isinstance(on_block, str):
+        return {on_block}
+    if isinstance(on_block, list):
+        return set(on_block)
+    if isinstance(on_block, dict):
+        return set(on_block.keys())
+    return set()
+
+
+def _self_hosted(job: dict) -> bool:
+    runs_on = job.get("runs-on")
+    if isinstance(runs_on, str):
+        return "self-hosted" in runs_on or "${{" in runs_on
+    if isinstance(runs_on, list):
+        return any("self-hosted" in str(x) for x in runs_on)
+    if isinstance(runs_on, dict):
+        return True  # runner groups are always treated as self-hosted
+    return False
 
 GPU_REQ_KEYS = {
     "name_must_contain",
@@ -57,6 +104,7 @@ REQUIRED_EXECUTABLES = [
     "setup.sh",
     "benchmark.sh",
     "tools/build-solver.sh",
+    "tools/runner-preflight.sh",
     "tools/fetch-cutlass.sh",
     "tools/fetch-cuda-redist.sh",
     "tools/test-build-sandbox.sh",
@@ -182,6 +230,22 @@ def check_workflows() -> dict[str, dict]:
             if "permissions" in job:
                 _check_permissions(job["permissions"], f"{rel} (job {job_name})")
             job_uses = job.get("uses")
+            # Self-hosted runners execute untrusted solver code: they may only be
+            # reached through the executor (workflow_call), never from push/PR events.
+            trig = _triggers(data)
+            if _self_hosted(job) and trig != {"workflow_call"}:
+                err(f"{rel} (job {job_name}): self-hosted jobs are only allowed in the workflow_call executor (triggers: {sorted(trig)})")
+            if isinstance(job_uses, str) and EXECUTOR_PATH in job_uses:
+                if trig != {"workflow_dispatch"}:
+                    err(f"{rel}: workflows calling the GPU executor must trigger only on workflow_dispatch (got {sorted(trig)})")
+                m = EXECUTOR_RE.match(job_uses)
+                if not m:
+                    err(f"{rel} (job {job_name}): GPU executor must be called as <owner>/<repo>/{EXECUTOR_PATH}@main, got {job_uses!r} (H18)")
+                else:
+                    repo = expected_repo()
+                    if repo and m.group(1).lower() != repo.lower():
+                        err(f"{rel} (job {job_name}): GPU executor points at {m.group(1)!r} but this repository is {repo!r}; rewrite the owner/repo in every benchmark-<track>.yml")
+                continue
             if isinstance(job_uses, str) and not job_uses.startswith("./.github/workflows/"):
                 if not SHA_PIN_RE.match(job_uses):
                     err(f"{rel} (job {job_name}): reusable workflow {job_uses!r} is not SHA-pinned")
@@ -314,8 +378,8 @@ def check_benchmark_json(lbs: dict[str, dict], workflows: dict[str, dict]) -> No
         else:
             wf = workflows[wf_name]
             bench_job = (wf.get("jobs") or {}).get("benchmark") or {}
-            if bench_job.get("uses") != "./.github/workflows/benchmark-gpu.yml":
-                err(f".github/workflows/{wf_name}: must call ./.github/workflows/benchmark-gpu.yml")
+            if not EXECUTOR_RE.match(str(bench_job.get("uses") or "")):
+                err(f".github/workflows/{wf_name}: must call <owner>/<repo>/{EXECUTOR_PATH}@main")
             if (bench_job.get("with") or {}).get("track") != name:
                 err(f".github/workflows/{wf_name}: with.track must equal {name!r}")
 

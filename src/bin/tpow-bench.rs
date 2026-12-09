@@ -217,6 +217,16 @@ struct Ctx {
     seccomp_active: bool,
     quiet_stderr: bool,
     results_tsv: PathBuf,
+    cgroup: tpow::harness::cgroup::CgroupConfig,
+    /// Start of the run; everything must finish within `lb.run_deadline_s` (H17).
+    started: std::time::Instant,
+}
+
+impl Ctx {
+    /// Time left before `run_deadline_s`; fails the run once it is exhausted.
+    fn remaining(&self) -> Option<Duration> {
+        Duration::from_secs(self.lb.run_deadline_s).checked_sub(self.started.elapsed())
+    }
 }
 
 fn fail(ctx: &Ctx, reason: &str, report: &mut Value) -> ! {
@@ -288,6 +298,8 @@ fn allow_fork() -> bool {
 }
 
 fn setup_for<'a>(ctx: &'a Ctx, label: &str) -> WorkerSetup<'a> {
+    // Never let a single worker outlive the whole-run deadline (H17).
+    let left = ctx.remaining().unwrap_or(Duration::from_millis(1));
     WorkerSetup {
         solver: &ctx.args.solver,
         params: ctx.params,
@@ -295,11 +307,12 @@ fn setup_for<'a>(ctx: &'a Ctx, label: &str) -> WorkerSetup<'a> {
         gpu_minor: ctx.gpu.as_ref().and_then(|g| g.device_minor),
         use_bwrap: ctx.use_bwrap,
         user_namespace: ctx.lb.sandbox_user_namespace,
-        init_timeout: Duration::from_secs(ctx.lb.init_timeout_s),
-        run_timeout: Duration::from_secs(ctx.lb.trial_timeout_s),
+        init_timeout: Duration::from_secs(ctx.lb.init_timeout_s).min(left),
+        run_timeout: Duration::from_secs(ctx.lb.trial_timeout_s).min(left),
         stderr_prefix: format!("[worker:{label}]"),
         forbid_processes: ctx.seccomp_active,
         quiet_stderr: ctx.quiet_stderr,
+        cgroup: Some(&ctx.cgroup),
     }
 }
 
@@ -371,6 +384,7 @@ fn main() {
     }
 
     let quiet_stderr = std::env::var_os("TPOW_QUIET_WORKER").is_some_and(|v| v == "1");
+    let (lb_memory_max, lb_pids_max) = (lb.worker_memory_max_bytes, lb.worker_pids_max);
     let mut ctx = Ctx {
         results_tsv: out_dir.join("results.tsv"),
         args,
@@ -381,6 +395,8 @@ fn main() {
         use_bwrap: false,
         seccomp_active: false,
         quiet_stderr,
+        cgroup: tpow::harness::cgroup::CgroupConfig::from_env(lb_memory_max, lb_pids_max),
+        started: std::time::Instant::now(),
     };
     let mut report = json!({
         "harness": "tpow-bench",
@@ -528,6 +544,22 @@ fn main() {
         eprintln!("!! seccomp process filtering is unavailable on this OS (development only, never official)");
         ctx.seccomp_active = false;
     }
+    // Optional cgroup v2 confinement (H15): probe once, fail closed if required.
+    match ctx.cgroup.preflight() {
+        Ok(Some(summary)) => {
+            println!("  cgroup      : {summary}");
+            report["cgroup"] = json!({"enabled": true, "config": ctx.cgroup, "summary": summary});
+        }
+        Ok(None) => {
+            println!("  cgroup      : none (set TPOW_CGROUP_PARENT to cap worker host memory)");
+            report["cgroup"] = json!({"enabled": false, "config": ctx.cgroup});
+        }
+        Err(e) => fail(&ctx, &e, &mut report),
+    }
+    println!(
+        "  deadline    : {} s for the whole run",
+        ctx.lb.run_deadline_s
+    );
     report["allow_fork"] = json!(allow_fork());
     report["seccomp"] = json!(ctx.seccomp_active);
     // Fail closed if the selected GPU's device node is unknown or absent: the
@@ -601,6 +633,16 @@ fn main() {
     let ops_trial = n_units as f64 * ctx.params.ops_per_unit() as f64;
     for t in 0..(n_warm + n_meas) {
         let phase = if t < n_warm { "warmup" } else { "measured" };
+        if ctx.remaining().is_none() {
+            fail(
+                &ctx,
+                &format!(
+                    "run exceeded run_deadline_s = {} s before trial {t}",
+                    ctx.lb.run_deadline_s
+                ),
+                &mut report,
+            );
+        }
         let w = worker::spawn(&setup_for(&ctx, &format!("{phase}{t}")))
             .unwrap_or_else(|e| fail(&ctx, &e, &mut report));
         let mut gate = json!(null);
@@ -608,7 +650,8 @@ fn main() {
             let (waited, temp, ok) = gpu::thermal_gate(
                 g.index,
                 c,
-                Duration::from_secs(ctx.lb.thermal_gate_max_wait_s),
+                Duration::from_secs(ctx.lb.thermal_gate_max_wait_s)
+                    .min(ctx.remaining().unwrap_or_default()),
             );
             gate = json!({"gate_c": c, "waited_s": waited, "temp_c": temp, "reached": ok});
         }
@@ -644,7 +687,7 @@ fn main() {
         );
         trials_json.push(json!({
             "trial": t, "phase": phase, "seconds": out.seconds, "tops": tops,
-            "cpu_seconds": out.cpu_seconds, "cpu_cores": cores, "init_seconds": out.init_seconds,
+            "cpu_seconds": out.cpu_seconds, "cpu_cores": cores, "init_seconds": out.init_seconds, "cgroup_confined": out.cgroup_confined,
             "nonce": to_hex(&nonce), "seed": to_hex(&seed), "first_unit": first_unit, "telemetry": tel, "thermal_gate": gate,
             "audit": {
                 "units": idx.len(),

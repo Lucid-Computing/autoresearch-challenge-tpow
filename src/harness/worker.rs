@@ -39,6 +39,8 @@ pub struct WorkerSetup<'a> {
     /// Drop worker stderr instead of forwarding it (ranked CI: worker output
     /// must not reach public logs, docs/SECURITY-REVIEW.md H3).
     pub quiet_stderr: bool,
+    /// Optional cgroup v2 confinement (memory, pids, kill, CPU accounting; H15).
+    pub cgroup: Option<&'a super::cgroup::CgroupConfig>,
 }
 
 /// Printable form of one worker stderr line: control characters (ANSI escapes,
@@ -116,8 +118,11 @@ fn drain_stderr_stream<R: Read, F: FnMut(&str)>(mut reader: R, quiet: bool, mut 
 pub struct TrialOutput {
     pub digests: Vec<u8>,
     pub seconds: f64,
+    /// max(/proc process-tree accounting, cgroup cpu.stat) over the timed window.
     pub cpu_seconds: f64,
     pub init_seconds: f64,
+    /// Whether the worker ran inside a per-worker cgroup.
+    pub cgroup_confined: bool,
 }
 
 enum Ev {
@@ -161,6 +166,7 @@ pub struct ReadyWorker {
     init_seconds: f64,
     run_timeout: Duration,
     killed: bool,
+    cgroup: Option<super::cgroup::WorkerCgroup>,
 }
 
 fn make_scratch() -> Result<ScratchGuard, String> {
@@ -224,6 +230,14 @@ pub fn spawn(setup: &WorkerSetup) -> Result<ReadyWorker, String> {
     #[cfg(not(target_os = "linux"))]
     let seccomp_fd = None;
 
+    // Per-worker cgroup (optional, H15). Created before spawn so the child can
+    // join it in pre_exec, before bwrap or the solver ever run.
+    let cgroup = match setup.cgroup {
+        Some(cfg) if cfg.parent.is_some() => Some(super::cgroup::WorkerCgroup::create(cfg)?),
+        _ => None,
+    };
+    let cgroup_fd = cgroup.as_ref().map(|c| c.procs_fd());
+
     let spec = SandboxSpec {
         solver: &staged,
         scratch: scratch.path(),
@@ -249,6 +263,12 @@ pub fn spawn(setup: &WorkerSetup) -> Result<ReadyWorker, String> {
         cmd.pre_exec(move || {
             // Own process group so the whole tree can be killed at once, and die with us.
             libc::setpgid(0, 0);
+            // Host-resource limits (H15/H16): no core dumps, bounded fds and file sizes,
+            // then join the per-worker cgroup (memory/pids caps) when configured.
+            super::cgroup::apply_rlimits_in_child()?;
+            if let Some(fd) = cgroup_fd {
+                super::cgroup::join_in_child(fd)?;
+            }
             #[cfg(target_os = "linux")]
             {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
@@ -367,6 +387,7 @@ pub fn spawn(setup: &WorkerSetup) -> Result<ReadyWorker, String> {
         init_seconds: 0.0,
         run_timeout: setup.run_timeout,
         killed: false,
+        cgroup,
     };
 
     let write_res = w
@@ -421,6 +442,7 @@ impl ReadyWorker {
             .map_err(|_| "reader thread gone".to_string())?;
         let line = run_line(seed, first_unit, n_units);
         let cpu0 = tree_cpu_seconds(self.pid());
+        let cg_cpu0 = self.cgroup.as_ref().map(|c| c.cpu_seconds());
         let t0 = Instant::now();
         let wr = self
             .stdin
@@ -437,6 +459,8 @@ impl ReadyWorker {
         // before sleeping EXIT_GRACE, so a worker has no window to destroy a foreign
         // CUDA context or hide CPU time.
         let cpu1 = tree_cpu_seconds(self.pid());
+        let cg_cpu1 = self.cgroup.as_ref().map(|c| c.cpu_seconds());
+        let oom_kills = self.cgroup.as_ref().map(|c| c.oom_kills()).unwrap_or(0);
         let foreign = match (&res, &self.gpu_uuid) {
             (Ok(Ev::Done(..)), Some(uuid)) => match tree_pids(self.pid()) {
                 Ok(pids) => super::gpu::foreign_contexts(&pids, uuid),
@@ -474,19 +498,32 @@ impl ReadyWorker {
                 if !seconds.is_finite() || seconds <= 0.0 {
                     Err(format!("invalid trial duration: {seconds}"))
                 } else {
-                    match (cpu0, cpu1) {
-                        (Ok(c0), Ok(c1)) => Ok(TrialOutput {
+                    // With a cgroup, the kernel's own accounting is authoritative too:
+                    // take the larger of the two so neither view can under-report.
+                    let cg_delta = match (cg_cpu0, cg_cpu1) {
+                        (Some(Ok(a)), Some(Ok(b))) => Ok(Some((b - a).max(0.0))),
+                        (None, None) => Ok(None),
+                        (Some(Err(e)), _) | (_, Some(Err(e))) => Err(e),
+                        _ => Err("cgroup CPU accounting unavailable".to_string()),
+                    };
+                    match (cpu0, cpu1, cg_delta) {
+                        (Ok(c0), Ok(c1), Ok(cg)) => Ok(TrialOutput {
                             digests: buf,
                             seconds,
-                            cpu_seconds: (c1 - c0).max(0.0),
+                            cpu_seconds: (c1 - c0).max(0.0).max(cg.unwrap_or(0.0)),
                             init_seconds,
+                            cgroup_confined: cg.is_some(),
                         }),
-                        (Err(e), _) | (_, Err(e)) => {
+                        (_, _, Err(e)) => Err(format!("could not account worker CPU time: {e}")),
+                        (Err(e), _, _) | (_, Err(e), _) => {
                             Err(format!("could not account worker CPU time: {e}"))
                         }
                     }
                 }
             }
+            Ok(Ev::Fail(e)) if oom_kills > 0 => Err(format!(
+                "worker was OOM-killed by its cgroup memory limit during RUN ({e})"
+            )),
             Ok(Ev::Fail(e)) => Err(format!("worker failed during RUN: {e}")),
             Ok(Ev::Ready(_) | Ev::ExtraBytes) => Err("protocol error".into()),
             Err(_) => Err(format!("trial exceeded timeout {:?}", self.run_timeout)),
@@ -522,6 +559,9 @@ impl ReadyWorker {
         }
         self.killed = true;
         drop(self.stdin.take());
+        if let Some(cg) = &self.cgroup {
+            cg.kill_all();
+        }
         unsafe {
             libc::killpg(self.pgid, libc::SIGKILL);
         }
@@ -533,6 +573,8 @@ impl ReadyWorker {
         if let Some(h) = self.stderr_thread.take() {
             let _ = h.join();
         }
+        // Dropping the cgroup kills any straggler and removes the directory.
+        drop(self.cgroup.take());
         let _ = std::fs::remove_dir_all(&self.scratch);
     }
 }

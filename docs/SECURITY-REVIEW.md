@@ -1,8 +1,8 @@
-# TPoW-v1 security review (pre-launch red team, passes 1 and 2)
+# TPoW-v1 security review (pre-launch red team, passes 1, 2 and 3)
 
 **Date:** 2026-11-30
 **Scope:** Pass 1 reviewed commit `31d5700` (`SPEC.md`, `src/`, `worker/`, `tools/`, `.github/workflows/`, `leaderboards/`). Pass 2 audited the post-remediation tree, refined the cryptanalytic cost models and audit math, and closed remaining harness, build-sandbox and CI findings (§11).
-**Status:** Pass 1 findings H1-H7, S1, S2, I3 and I4 are fixed and regression-tested (§10). Pass 2 findings H8-H14 and the S3 code fix are fixed and verified (§11). Live Linux and H100 SXM verification passed on Lucid hardware (`h100-sxm-8-0`, Slurm job `7851`, §2 and §11), uncovering and fixing a `sandbox.rs` mount-ordering bug. Open items: active multi-GPU H5 poaching verification, H200 SXM hardware runs, and process decisions M1 (sustained-mode threshold), M2 (commit-reveal and drand BLS verification) and M3 (confirmed re-runs for leaders) (§9).
+**Status:** Pass 1 findings H1-H7, S1, S2, I3 and I4 are fixed and regression-tested (§10). Pass 2 findings H8-H14 and the S3 code fix are fixed and verified (§11). Live Linux and H100 SXM verification passed on Lucid hardware (`h100-sxm-8-0`, Slurm job `7851`, §2 and §11), uncovering and fixing a `sandbox.rs` mount-ordering bug. Open items: active multi-GPU H5 poaching verification, H200 SXM hardware runs, and process decisions M1 (sustained-mode threshold), M2 (commit-reveal and drand BLS verification) and M3 (confirmed re-runs for leaders) (§9). Pass 3 (2026-12-09, §12) moved the self-hosted runner host and its network into scope: findings H15-H19 are fixed in the repository, and operator guardrails O1-O7 must be in place on the hosting site before external submissions run (`docs/RUNNER-HARDENING.md`).
 
 This review asks two independent questions before submissions open:
 
@@ -38,6 +38,12 @@ Pass 2 audited the hardened tree and uncovered one new High build-time vulnerabi
 | H12 | 2 | Medium | harness | H5 `foreign_contexts` ran after 500 ms grace; PCI bus truncation broke domains `> 0xFFFF` | `[confirmed]` on H100 | Fixed in Pass 2 (§11); `foreign_contexts` + `clocks_event_reasons` (`0x4`) verified live on H100 SXM |
 | H13 | 2 | Medium | worker | `worker/main.cpp` `EINTR`, `u64` emit wrap, unvalidated `PARAMS` div-by-zero, permissive `RUN` parse | `[code review]` | Fixed in Pass 2 (§11) |
 | H14 | 2 | Medium | CI | `ci.yml` compiled and ran `host_test` unsandboxed; `benchmark-gpu.yml` staging/assertion gaps | `[code review]` | Fixed in Pass 2 (§11) |
+| H15 | 3 | High | harness/host | Worker host RAM unbounded (pinned/pageable allocations, tmpfs) could OOM a shared node | `[code review]` | Fixed (§12): rlimits + optional cgroup v2 memory/pids confinement, fail-closed `TPOW_REQUIRE_CGROUP=1` |
+| H16 | 3 | Medium | sandbox/host | Worker scratch was a writable bind of a host directory with no size cap (disk exhaustion); core dumps could land on host disk | `[confirmed]` | Fixed (§12): private 1 GiB tmpfs scratch, read-only solver bind, `RLIMIT_CORE=0` |
+| H17 | 3 | Medium | harness/CI | Worst-case run (~141 min) exceeded the 120-min workflow cap; one submission could hold the dedicated host | `[code review]` | Fixed (§12): `run_deadline_s` (1800 s) bounds every timeout; workflow cap 45 min |
+| H18 | 3 | High | CI/runner | GPU executor resolved from the dispatched submission ref (`uses: ./...`); any dispatch on a modified ref ran unsandboxed steps on the self-hosted runner | `[code review]` | Fixed in repo (§12): executor pinned `@main`, provenance + ancestry checks, linter; **runner-group workflow restriction is an operator MUST (O1)** |
+| H19 | 3 | Medium | build/host | Compiler memory unbounded (template/constexpr bombs) could OOM the host | `[code review]` | Fixed (§12): 32 GiB address-space cap, optional cgroup, `ulimit -c 0` |
+| O1-O7 | 3 | High (operator) | infrastructure | Runner admission, ephemerality, network segmentation, shared storage/credentials, privileges, kernel/driver posture, monitoring | n/a | Operator guardrails (§12, `docs/RUNNER-HARDENING.md`); checked by `tools/runner-preflight.sh` |
 | M1 | 1 | Medium | method | Bound is a ~4.6 s cold-start burst; deployment runs hot and sustained | `[estimate]` | Open process decision; documented |
 | M2 | 1 | Low | method | Organiser can grind private nonce; drand BLS signature unverified | `[code review]` | Doc corrected; commit-reveal open |
 | M3 | 1 | Low | method | Best-of-N submissions inflate the published bound by run-to-run noise | `[estimate]` | Open process decision |
@@ -351,3 +357,55 @@ Open items remaining after Pass 2 and live H100 SXM verification:
 * M3: require confirmed re-runs (median of 3 independent runs on the ranked host) for the published bound.
 * M2: add commit-reveal of `H(nonce_t)` and drand BLS signature verification if organiser ungrindability is required.
 * Operator and hardware actions: ephemeral JIT-registered GPU runners, `kernel.apparmor_restrict_unprivileged_userns=0` (or setuid bwrap), ECC enabled, active multi-GPU H5 poaching PoC on an 8-GPU host, H200 SXM hardware dry run and baseline, and full-host AMX calibration alongside an AMX-assisted `h100-sxm-gpucpu` solver (§9).
+
+## 12. Pass 3: runner host and network threat model (2026-12-09)
+
+Passes 1 and 2 placed "the Yukon platform's internal submission pipeline" and the runner host outside the review boundary. Ranked runs will execute on GPU nodes hosted by a third party (RISE, Luleå) on behalf of Yukon, so Pass 3 brings that boundary into scope. The question changes from "can a submission inflate its score?" to **"what can a malicious submission do to the host and the hosting site's network, and how is that bounded?"**
+
+### 12.1 Where untrusted code runs
+
+| Step | Code | Runs as | Confinement |
+|---|---|---|---|
+| Checkout | git (trusted) | runner user | none needed (data only); untrusted tree deleted before any build |
+| Surface verification and staging | executor workflow from `main` | runner user | trusted code; rejects any path outside `solvers/<track>/`, symlinks, special files, bad names, > 8 MiB |
+| Build | `nvcc` on **untrusted sources** | runner user | bwrap (no network, RO allow-listed FS), timeout 300 s, output 256 MiB, **address space 32 GiB (H19)**, optional cgroup |
+| Run | **untrusted solver binary** | uid 65534 in a user namespace | bwrap (no network, RO allow-listed root, single GPU device), seccomp (no new processes), **tmpfs scratch (H16)**, **rlimits and optional cgroup (H15)**, per-trial and **whole-run deadline (H17)** |
+| Scoring | `tpow-bench` (trusted, never links solver code) | runner user | outputs written only by the trusted process |
+
+The untrusted code has **no network access at any step**, and it never runs outside bubblewrap on ranked hosts.
+
+### 12.2 Adversary goals against the infrastructure
+
+* **T1 Pivot into the hosting network:** use the GPU host as a foothold to reach internal services, storage, schedulers or other tenants. Requires a sandbox escape first, then host network reach.
+* **T2 Credential theft and persistence:** steal runner registration credentials, tokens or cluster keys; receive future jobs; tamper with other contestants' scores.
+* **T3 Denial of service:** exhaust host RAM, disk, file descriptors or time; wedge the GPU.
+* **T4 Workflow takeover:** run attacker-chosen steps on the runner outside the sandbox by changing workflow definitions.
+* **T5 Data exposure:** read other files on the host or shared storage.
+
+The only route to T1, T2 and T5 that does not depend on the workflow (T4) is a **kernel or NVIDIA driver vulnerability** exploited from inside the sandbox. Bubblewrap is not a VM and the repository cannot exclude this. The design goal is therefore that such an escape stays contained: the operator guardrails below make a compromised runner host worthless as a pivot.
+
+### 12.3 Findings fixed in the repository
+
+* **H18 (High): executor resolved from the submission ref.** Ranked callers used `uses: ./.github/workflows/benchmark-gpu.yml`, which GitHub resolves at the dispatched ref, i.e. the `submissions/*` branch. Every check in the executor, including the trusted-checkout and surface verification, was therefore only as strong as Yukon's guarantee that a submission commit never touches `.github/`. Anyone able to dispatch a workflow on an arbitrary ref (repository writers, the integration token) could run unsandboxed steps as the runner user. *Fix:* callers now use `<owner>/<repo>/.github/workflows/benchmark-gpu.yml@main`. The executor verifies `job.workflow_repository` / `job.workflow_sha`, checks out the harness at `job.workflow_sha` (failing rather than falling back if it is missing), and refuses to run unless that commit is an ancestor of the default branch. `tools/check-repo.py` rejects local executor paths, a foreign `owner/repo`, and self-hosted jobs in workflows triggered by anything but `workflow_call`. *Residual:* a forged caller can still invoke the `main` executor with arbitrary `runs_on`, and a workflow file written from scratch is not bound by any repository check. Only the **runner group's "selected workflows" restriction (O1)** stops arbitrary workflows from reaching GPU runners.
+* **H15 (High): worker host memory unbounded.** tmpfs mounts were capped, but heap and pinned host memory were not. A solver allocating hundreds of GiB of pinned memory could trigger the kernel OOM killer on a shared node. *Fix:* `RLIMIT_CORE=0`, `RLIMIT_NOFILE=4096` and `RLIMIT_FSIZE=2 GiB` in `pre_exec`, plus optional cgroup v2 confinement (`src/harness/cgroup.rs`). With `TPOW_CGROUP_PARENT`, each worker joins a fresh child cgroup in `pre_exec`, before bwrap executes, with `memory.max`, `memory.swap.max=0`, `memory.oom.group=1` and `pids.max`. Teardown uses `cgroup.kill`, and the CPU budget takes the maximum of the `/proc` tree sum and `cpu.stat`. `TPOW_REQUIRE_CGROUP=1` (repository variable) fails closed if confinement or the memory/pids controllers are missing. Tests: `cgroup_confinement_runs_and_cleans_up`, `required_cgroup_fails_closed_without_parent`, `rlimits_apply_in_a_child`.
+* **H16 (Medium): host-disk scratch.** The per-trial scratch (cwd, `HOME`, `TMPDIR`, CUDA JIT cache) was a writable bind of a host directory under `TPOW_SCRATCH_BASE` (default `$TMPDIR`, often disk-backed) with no size limit, so a solver could fill the runner's disk. *Fix:* scratch is now a 1 GiB private tmpfs at the same path, with only the staged solver bind-mounted read-only. Test: `worker_runs_with_host_resource_limits` (the adversarial worker checks `statfs(".")` is tmpfs, the solver is read-only and the rlimits are set; confirmed to fail on the previous host bind with `f_type 0xef53`).
+* **H17 (Medium): unbounded host occupancy.** Init 300 s + trial 600 s + thermal 180 s across conformance and 7 trials allowed ~141 min, beyond the 120-min workflow cap. *Fix:* `run_deadline_s` (default 1800 s) clamps every init, trial and thermal wait to the time remaining; workflow `timeout-minutes: 45`. Test: `run_deadline_bounds_total_runtime`.
+* **H19 (Medium): compiler memory.** `tools/build-solver.sh` capped time and output size but not memory. *Fix:* `ulimit -v` (`TPOW_BUILD_MAX_VMEM_KB`, default 32 GiB), `ulimit -c 0` and an optional build cgroup under `TPOW_CGROUP_PARENT` with `memory.max` and no swap. Tests: two new cases in `tools/test-build-sandbox.sh` (13/13 with real `nvcc` 12.8 and in mock mode).
+
+### 12.4 Operator guardrails (cannot be enforced from the repository)
+
+| ID | Guardrail | Why | Checked by |
+|---|---|---|---|
+| O1 | Runner group admits only `benchmark-gpu.yml@refs/heads/main` of this repository | closes T4 completely (H18 residual) | org settings |
+| O2 | Ephemeral runners, reimaged host or VM per job | an escape cannot persist or steal reusable runner credentials (T2) | preflight (`TPOW_RUNNER_EPHEMERAL` or `.runner`) |
+| O3 | Isolated network segment, default-deny egress, allow-list GitHub + drand, no route to site ranges, BMC, metadata, storage or schedulers | an escape cannot pivot (T1) | preflight `TPOW_EGRESS_DENY_TARGETS`, `TPOW_EGRESS_ALLOW_ONLY` |
+| O4 | No shared filesystems, no cluster credentials (`munge.key`, keytabs, SSH keys) on runner hosts; not a shared Slurm node | an escape finds nothing to read or reuse (T2, T5) | preflight (network filesystems), audit |
+| O5 | Dedicated unprivileged runner user (no root, sudo or privileged groups) | an escape starts unprivileged | preflight (root is a hard fail) |
+| O6 | Patched and pinned kernel and NVIDIA driver; sysctls (`unprivileged_bpf_disabled`, `kptr_restrict`, `dmesg_restrict`, `ptrace_scope`); no MPS; MIG off | shrinks the realistic escape surface | preflight |
+| O7 | Monitoring, kill switch and incident procedure | detection and response | drill |
+
+`tools/runner-preflight.sh` runs in the ranked workflow before any untrusted code is built. Its hard checks (not root, bwrap namespaces work, no MPS, MIG off, idle GPU) always fail closed. Its posture checks (O2-O6) warn by default and fail closed once the repository variable `TPOW_PREFLIGHT_STRICT=1` is set. It never prints internal deny targets, because workflow logs are public. The strongest deployment is **one throwaway VM per job with GPU passthrough**, which turns a kernel or driver escape into a VM escape problem.
+
+### 12.5 Verification
+
+Run on a 4-vCPU Linux host (cgroup v2 unified hierarchy, bubblewrap 0.9.0, no GPU): `cargo test --release --locked` (40 library/unit + 24 end-to-end harness tests, including the four new Pass 3 tests), `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`, `tools/check-repo.py` (plus negative tests: a local `./` executor and a self-hosted job in `ci.yml` are both rejected, and a copy under another `GITHUB_REPOSITORY` fails until the caller owner/repo is rewritten), ShellCheck on all scripts, `tools/test-build-sandbox.sh` with real `nvcc 12.8.93` (13/13, including a full sandboxed `sm_90a` solver build under the new memory cap and build cgroup) and in mock mode. Not yet verified on GPU hardware: cgroup memory/pids enforcement together with CUDA (this host's cgroup v2 tree had no memory controller, so `memory.max` paths were exercised only for creation and cleanup), and the `job.workflow_*` contexts on a real self-hosted dispatch. Both should be part of the dev dry-run.
