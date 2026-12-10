@@ -3,25 +3,8 @@
   "name": "tpow-gpu-pow",
   "tracks": [
     {
-      "name": "h100-sxm",
-      "description": "TPoW-v1 GPU proof of work on one NVIDIA H100 SXM5 80GB (stock 700 W). Compute 2^22 unit digests of a seeded pseudorandom int8 MLP (d=4096, 4 hidden layers; dense INT8 GEMM with exact int32 accumulation; bit-exact, no tolerance) as fast as possible. Fresh sandboxed single-process worker per trial (threads allowed, no fork); private seed and random first_unit < 2^40 are revealed only after READY; timing is external; 1,024 random interior units plus endpoints are audited on the CPU per trial. GPU-only: at most 2 CPU cores on average. Edit solvers/h100-sxm. Score: median verified effective INT8 TOPS over 5 measured trials after 2 warm-up trials (higher is better).",
-      "category": "cuda",
-      "direction": "+",
-      "editablePaths": ["solvers/h100-sxm"],
-      "setupCommand": ["bash", "-lc", "./setup.sh --track h100-sxm"],
-      "benchmarkCommand": ["bash", "-lc", "./benchmark.sh --track h100-sxm"],
-      "scorePath": "results/h100-sxm/score.json",
-      "maxSubmissionBytes": 8388608,
-      "runner": {
-        "provider": "github-actions",
-        "workflow": "benchmark-h100-sxm.yml",
-        "maxConcurrentWorkflows": 1,
-        "scoreArtifactName": "benchmark-score"
-      }
-    },
-    {
       "name": "h100-nvl",
-      "description": "TPoW-v1 GPU proof of work on one NVIDIA H100 NVL 94GB (PCIe card, 400 W board power limit). Same bit-exact function, single-process sandbox, random first_unit < 2^40, 2-CPU-core budget, CPU audits, and scoring as h100-sxm, on a card with 43% less board power, so scores are not comparable with h100-sxm. Edit solvers/h100-nvl. Score: median verified effective INT8 TOPS over 5 measured trials after 2 warm-up trials (higher is better).",
+      "description": "TPoW-v1 GPU proof of work on one NVIDIA H100 NVL 94GB (PCIe card, 400 W board power limit, 55 C thermal gate). Compute 2^22 unit digests of a seeded pseudorandom int8 MLP (d=4096, 4 hidden layers; dense INT8 GEMM with exact int32 accumulation; bit-exact, no tolerance) as fast as possible. Fresh sandboxed single-process worker per trial (threads allowed, no fork); private seed and random first_unit < 2^40 are revealed only after READY; timing is external; 1,024 random interior units plus endpoints are audited on the CPU per trial. GPU-only: at most 2 CPU cores on average. Edit solvers/h100-nvl. Score: median verified effective INT8 TOPS over 5 measured trials after 2 warm-up trials (higher is better).",
       "category": "cuda",
       "direction": "+",
       "editablePaths": ["solvers/h100-nvl"],
@@ -32,40 +15,6 @@
       "runner": {
         "provider": "github-actions",
         "workflow": "benchmark-h100-nvl.yml",
-        "maxConcurrentWorkflows": 1,
-        "scoreArtifactName": "benchmark-score"
-      }
-    },
-    {
-      "name": "h200-sxm",
-      "description": "TPoW-v1 GPU proof of work on one NVIDIA H200 SXM 141GB (stock 700 W). Same bit-exact function, single-process sandbox, random first_unit < 2^40, 2-CPU-core budget, CPU audits, and scoring as h100-sxm. Edit solvers/h200-sxm. Score: median verified effective INT8 TOPS over 5 measured trials after 2 warm-up trials (higher is better).",
-      "category": "cuda",
-      "direction": "+",
-      "editablePaths": ["solvers/h200-sxm"],
-      "setupCommand": ["bash", "-lc", "./setup.sh --track h200-sxm"],
-      "benchmarkCommand": ["bash", "-lc", "./benchmark.sh --track h200-sxm"],
-      "scorePath": "results/h200-sxm/score.json",
-      "maxSubmissionBytes": 8388608,
-      "runner": {
-        "provider": "github-actions",
-        "workflow": "benchmark-h200-sxm.yml",
-        "maxConcurrentWorkflows": 1,
-        "scoreArtifactName": "benchmark-score"
-      }
-    },
-    {
-      "name": "h100-sxm-gpucpu",
-      "description": "RED TEAM: TPoW-v1 on one H100 SXM5 80GB with the whole host CPU available (no CPU core budget; single-process worker, so use threads rather than fork). Measures how much a host CPU next to the GPU can add; the gap to h100-sxm is the published answer. Same bit-exact function, random first_unit < 2^40, and CPU audits as h100-sxm. Edit solvers/h100-sxm-gpucpu. Score: median verified effective INT8 TOPS over 5 measured trials after 2 warm-up trials (higher is better).",
-      "category": "cuda",
-      "direction": "+",
-      "editablePaths": ["solvers/h100-sxm-gpucpu"],
-      "setupCommand": ["bash", "-lc", "./setup.sh --track h100-sxm-gpucpu"],
-      "benchmarkCommand": ["bash", "-lc", "./benchmark.sh --track h100-sxm-gpucpu"],
-      "scorePath": "results/h100-sxm-gpucpu/score.json",
-      "maxSubmissionBytes": 8388608,
-      "runner": {
-        "provider": "github-actions",
-        "workflow": "benchmark-h100-sxm-gpucpu.yml",
         "maxConcurrentWorkflows": 1,
         "scoreArtifactName": "benchmark-score"
       }
