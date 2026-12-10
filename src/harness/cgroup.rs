@@ -35,6 +35,22 @@ pub struct CgroupConfig {
     pub pids_max: u64,
 }
 
+/// Summary of a validated cgroup v2 parent directory.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct CgroupPreflight {
+    pub summary: String,
+    pub has_memory: bool,
+    pub has_pids: bool,
+    pub controllers: Vec<String>,
+}
+
+impl CgroupPreflight {
+    /// True only when both `memory` and `pids` controllers are active.
+    pub fn is_confined(&self) -> bool {
+        self.has_memory && self.has_pids
+    }
+}
+
 impl CgroupConfig {
     /// `TPOW_CGROUP_PARENT=<dir>`, `TPOW_REQUIRE_CGROUP=1`.
     pub fn from_env(memory_max_bytes: u64, pids_max: u64) -> CgroupConfig {
@@ -49,7 +65,7 @@ impl CgroupConfig {
     }
 
     /// Validate the configuration once at harness start (fail fast).
-    pub fn preflight(&self) -> Result<Option<String>, String> {
+    pub fn preflight(&self) -> Result<Option<CgroupPreflight>, String> {
         let Some(parent) = &self.parent else {
             if self.required {
                 return Err(
@@ -76,8 +92,14 @@ impl CgroupConfig {
             },
             probe.controllers.join(" ")
         );
+        let out = CgroupPreflight {
+            summary,
+            has_memory: probe.has_memory,
+            has_pids: probe.has_pids,
+            controllers: probe.controllers.clone(),
+        };
         drop(probe);
-        Ok(Some(summary))
+        Ok(Some(out))
     }
 }
 
@@ -166,6 +188,11 @@ impl WorkerCgroup {
         Ok(cg)
     }
 
+    /// True only when both `memory` and `pids` controllers are active on this cgroup.
+    pub fn is_confined(&self) -> bool {
+        self.has_memory && self.has_pids
+    }
+
     /// Raw fd of `cgroup.procs`; the child writes `0` to it in `pre_exec`.
     pub fn procs_fd(&self) -> RawFd {
         self.procs.as_raw_fd()
@@ -244,37 +271,58 @@ pub unsafe fn join_in_child(fd: RawFd) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+type RlimitResource = libc::__rlimit_resource_t;
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+type RlimitResource = libc::c_int;
+
+/// Lower a single resource limit (never raising a stricter operator setting).
+/// Async-signal-safe: only libc calls, no allocation.
+unsafe fn lower_rlimit(res: RlimitResource, cap: u64) -> std::io::Result<()> {
+    let mut cur = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if libc::getrlimit(res, &mut cur) != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let cap_rlim = cap as libc::rlim_t;
+    let new = libc::rlimit {
+        rlim_cur: cur.rlim_cur.min(cap_rlim),
+        rlim_max: cur.rlim_max.min(cap_rlim),
+    };
+    if libc::setrlimit(res, &new) != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Hard per-process resource limits applied to the worker in `pre_exec`
 /// (async-signal-safe). Inherited across bwrap's exec into the solver.
 ///
 /// * `RLIMIT_CORE = 0`: a crashing solver never writes a core dump to host disk.
 /// * `RLIMIT_NOFILE = 4096`: bounds fd exhaustion attacks on the host.
 /// * `RLIMIT_FSIZE = 2 GiB`: no single file larger than the tmpfs caps anyway.
+/// * `RLIMIT_NPROC = 4096`: generous enough for multi-socket AMX + CUDA threads,
+///   while defending the outer host UID (`ucounts`) against thread bombs when
+///   cgroup `pids.max` is unavailable.
+/// * Linux `RLIMIT_MSGQUEUE = 0`, `RLIMIT_SIGPENDING = 1024`: closes per-UID
+///   POSIX mqueue and signal-queue exhaustion across user namespaces.
+///
+/// (`RLIMIT_AS` is deliberately omitted: CUDA UVA reserves hundreds of GiB of
+/// virtual address space, so physical RAM is bounded via cgroup v2 `memory.max`.)
 ///
 /// # Safety
 /// Only call between fork and exec.
 pub unsafe fn apply_rlimits_in_child() -> std::io::Result<()> {
-    const LIMITS: [(libc::__rlimit_resource_t, u64); 3] = [
-        (libc::RLIMIT_CORE, 0),
-        (libc::RLIMIT_NOFILE, 4096),
-        (libc::RLIMIT_FSIZE, 2 << 30),
-    ];
-    for (res, v) in LIMITS {
-        let mut cur = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        if libc::getrlimit(res, &mut cur) != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // Only ever lower limits (never raise a stricter operator setting).
-        let new = libc::rlimit {
-            rlim_cur: cur.rlim_cur.min(v),
-            rlim_max: cur.rlim_max.min(v),
-        };
-        if libc::setrlimit(res, &new) != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+    lower_rlimit(libc::RLIMIT_CORE, 0)?;
+    lower_rlimit(libc::RLIMIT_NOFILE, 4096)?;
+    lower_rlimit(libc::RLIMIT_FSIZE, 2 << 30)?;
+    lower_rlimit(libc::RLIMIT_NPROC, 4096)?;
+    #[cfg(target_os = "linux")]
+    {
+        lower_rlimit(libc::RLIMIT_MSGQUEUE, 0)?;
+        lower_rlimit(libc::RLIMIT_SIGPENDING, 1024)?;
     }
     Ok(())
 }
@@ -314,6 +362,48 @@ mod tests {
     }
 
     #[test]
+    fn cgroup_controller_truth_requires_both_memory_and_pids() {
+        let full = CgroupPreflight {
+            summary: "ok".into(),
+            has_memory: true,
+            has_pids: true,
+            controllers: vec!["memory".into(), "pids".into()],
+        };
+        assert!(full.is_confined());
+
+        for (mem, pids) in [(true, false), (false, true), (false, false)] {
+            let partial = CgroupPreflight {
+                summary: "partial".into(),
+                has_memory: mem,
+                has_pids: pids,
+                controllers: Vec::new(),
+            };
+            assert!(
+                !partial.is_confined(),
+                "expected is_confined() == false for has_memory={mem}, has_pids={pids}"
+            );
+        }
+
+        // Mock cgroup v2 dir with cpu only (no memory/pids): required must fail closed.
+        let d = std::env::temp_dir().join(format!("tpow-cg-ctrl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("cgroup.procs"), "").unwrap();
+        std::fs::write(d.join("cgroup.subtree_control"), "cpu\n").unwrap();
+        let req_cfg = CgroupConfig {
+            parent: Some(d.clone()),
+            required: true,
+            memory_max_bytes: 1 << 30,
+            pids_max: 64,
+        };
+        assert!(WorkerCgroup::create(&req_cfg)
+            .err()
+            .unwrap()
+            .contains("memory and pids controllers"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn rlimits_apply_in_a_child() {
         // Fork a child, apply limits, report them through the exit status.
         unsafe {
@@ -321,21 +411,55 @@ mod tests {
             assert!(pid >= 0);
             if pid == 0 {
                 let ok = apply_rlimits_in_child().is_ok();
-                let mut r = libc::rlimit {
+                let mut core = libc::rlimit {
                     rlim_cur: 1,
                     rlim_max: 1,
                 };
-                libc::getrlimit(libc::RLIMIT_CORE, &mut r);
-                let mut n = libc::rlimit {
+                libc::getrlimit(libc::RLIMIT_CORE, &mut core);
+                let mut nofile = libc::rlimit {
                     rlim_cur: 0,
                     rlim_max: 0,
                 };
-                libc::getrlimit(libc::RLIMIT_NOFILE, &mut n);
-                libc::_exit(if ok && r.rlim_max == 0 && n.rlim_max <= 4096 {
-                    0
-                } else {
-                    1
-                });
+                libc::getrlimit(libc::RLIMIT_NOFILE, &mut nofile);
+                let mut fsize = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                libc::getrlimit(libc::RLIMIT_FSIZE, &mut fsize);
+                let mut nproc = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                libc::getrlimit(libc::RLIMIT_NPROC, &mut nproc);
+                #[cfg(target_os = "linux")]
+                let extra_ok = {
+                    let mut mq = libc::rlimit {
+                        rlim_cur: 1,
+                        rlim_max: 1,
+                    };
+                    libc::getrlimit(libc::RLIMIT_MSGQUEUE, &mut mq);
+                    let mut sig = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    };
+                    libc::getrlimit(libc::RLIMIT_SIGPENDING, &mut sig);
+                    mq.rlim_max == 0 && sig.rlim_max <= 1024
+                };
+                #[cfg(not(target_os = "linux"))]
+                let extra_ok = true;
+                libc::_exit(
+                    if ok
+                        && core.rlim_max == 0
+                        && nofile.rlim_max <= 4096
+                        && fsize.rlim_max <= (2u64 << 30) as libc::rlim_t
+                        && nproc.rlim_max <= 4096
+                        && extra_ok
+                    {
+                        0
+                    } else {
+                        1
+                    },
+                );
             }
             let mut status = 0;
             libc::waitpid(pid, &mut status, 0);
